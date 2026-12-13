@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import random
@@ -122,6 +123,77 @@ class UnitTestsWithoutPillow(unittest.TestCase):
         self.assertTrue(r2w.glob_matches_posix("gui/special/b.png", "gui/special/**"))
         self.assertFalse(r2w.glob_matches_posix("images/special/b.png", "gui/special/**"))
         self.assertTrue(r2w.glob_matches_posix("images/BG_01.PNG", "images/bg_*.png"))
+
+    def test_live_progress_tty_and_non_tty_rendering(self) -> None:
+        class FakeTTY(io.StringIO):
+            encoding = "utf-8"
+
+            def isatty(self) -> bool:
+                return True
+
+        # Interactive ANSI 2-line rendering + log above bar
+        tty = FakeTTY()
+        prog = r2w.LiveProgress(
+            "[3/4] Конвертация",
+            total_items=2,
+            total_bytes=2000,
+            enabled=True,
+            show_savings=True,
+            stream=tty,
+            force_ansi=True,
+        )
+        try:
+            prog.start_item("images/bg/very_long_folder_name/background_scene_01.png")
+            prog.log("  [1/2] log line")
+            prog.advance(
+                rel_posix="images/bg/very_long_folder_name/background_scene_01.png",
+                orig_bytes=1200,
+                webp_bytes=300,
+                status="converted",
+            )
+            prog.start_item("images/bg/scene_02.jpg")
+            prog.advance(
+                rel_posix="images/bg/scene_02.jpg",
+                orig_bytes=800,
+                webp_bytes=400,
+                status="converted",
+            )
+        finally:
+            prog.close()
+
+        out = tty.getvalue()
+        self.assertIn("[3/4] Конвертация", out)
+        self.assertIn("100.0%", out)
+        self.assertIn("2/2", out)
+        self.assertIn("Вес:", out)
+        self.assertIn("-65.0%", out)
+        self.assertIn("[1/2] log line", out)
+
+        # Non-TTY rendering must contain NO ANSI escape codes
+        pipe = io.StringIO()
+        prog2 = r2w.LiveProgress(
+            "[3/4] Конвертация",
+            total_items=2,
+            total_bytes=2000,
+            enabled=True,
+            show_savings=True,
+            stream=pipe,
+        )
+        prog2.advance(rel_posix="a.png", orig_bytes=1000, webp_bytes=250, status="converted")
+        prog2.advance(rel_posix="b.png", orig_bytes=1000, webp_bytes=250, status="converted")
+        prog2.close()
+        out2 = pipe.getvalue()
+        self.assertNotIn("\x1b[", out2)
+        self.assertIn("[100%] 2/2", out2)
+        self.assertIn("-75.0%", out2)
+
+    def test_format_duration_and_truncate_middle(self) -> None:
+        self.assertEqual(r2w.format_duration(5), "00:05")
+        self.assertEqual(r2w.format_duration(125), "02:05")
+        self.assertEqual(r2w.format_duration(3661), "1:01:01")
+        short = r2w.truncate_middle("images/very/deep/folder/character_sprite.png", 24)
+        self.assertEqual(len(short), 24)
+        self.assertIn("...", short)
 
     def test_fast_dry_run_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -421,6 +493,22 @@ class FullIntegrationTests(unittest.TestCase):
             self.assertTrue((game / "images" / "bg.webp").exists())
             self.assertIn('"images/bg.webp"', rpy.read_text(encoding="utf-8"))
             self.assertGreater(rpy.stat().st_mtime, rpyc.stat().st_mtime)
+
+    def test_gui_large_photo_uses_lossy_while_textbox_stays_lossless(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            game = Path(td) / "game"
+            (game / "gui").mkdir(parents=True)
+            # Full-screen noisy menu background inside gui/ -> should use fast lossy WebP
+            make_noisy_rgb_image(800, 600, seed=31).save(game / "gui" / "main_menu.png", "PNG")
+            # Wide shallow textbox (1280x180, min dim <= 256) inside gui/ -> must stay lossless
+            make_noisy_rgb_image(640, 140, seed=32).save(game / "gui" / "textbox.png", "PNG", compress_level=1)
+
+            cfg = r2w.RunConfig(game_dir=game, mode="balanced", method=4)
+            report = r2w.run_optimizer(cfg)
+            conv_map = {item["source"]: item for item in report["converted_files"]}
+
+            self.assertEqual(conv_map["gui/main_menu.png"]["mode"], "lossy")
+            self.assertEqual(conv_map["gui/textbox.png"]["mode"], "lossless")
 
 
 if __name__ == "__main__":

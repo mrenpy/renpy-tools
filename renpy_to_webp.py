@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import fnmatch
 import io
 import json
@@ -29,11 +30,12 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:
     from PIL import Image, features as pil_features
@@ -71,6 +73,21 @@ DEFAULT_ROOT_SPECIAL_PREFIXES = (
 )
 
 GUI_DIR_NAMES = {"gui", "ui", "interface", "icons", "icon", "cursors", "cursor"}
+
+# In WebP lossless mode, `quality` controls CPU compression effort (output is ALWAYS 100% lossless).
+# Mapping effort from `method` avoids libwebp's extreme ~18x slowdown at quality=100/method=6
+# while keeping file size within ~0.6% of maximum effort.
+LOSSLESS_EFFORT_BY_METHOD = {
+    0: 0,
+    1: 20,
+    2: 35,
+    3: 50,
+    4: 75,
+    5: 85,
+    6: 100,
+}
+
+ANSI_ENABLED = False
 
 # Matches printf placeholders like %s, %d, %02d, %(name)s
 PRINTF_PLACEHOLDER_RE = re.compile(
@@ -160,7 +177,7 @@ class RunConfig:
     jpg_quality: int = 88
     png_quality: int = 90
     alpha_quality: int = 100
-    method: int = 6
+    method: int = 4
     exact: bool = True
     ui_max_dim: int = 256
     min_savings: float = 0.0
@@ -175,6 +192,7 @@ class RunConfig:
     workers: int = field(default_factory=lambda: max(1, os.cpu_count() or 4))
     report_path: Optional[Path] = None
     verbose: bool = False
+    show_progress: bool = True
 
 
 class UnionFind:
@@ -207,12 +225,404 @@ class UnionFind:
 
 
 def configure_console_encoding() -> None:
+    global ANSI_ENABLED
     for stream in (sys.stdout, sys.stderr):
         try:
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+    if not sys.stdout.isatty():
+        ANSI_ENABLED = False
+        return
+
+    if os.name == "nt":
+        # Enable VT100 / ANSI escape processing in Windows PowerShell / cmd.exe
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+                if kernel32.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING):
+                    ANSI_ENABLED = True
+                    return
+        except Exception:
+            pass
+        ANSI_ENABLED = bool(os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM"))
+    else:
+        ANSI_ENABLED = os.environ.get("TERM", "") != "dumb"
+
+
+def format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def truncate_middle(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    keep = max_len - 3
+    left = keep // 3
+    right = keep - left
+    return f"{text[:left]}...{text[-right:]}" if left > 0 else f"...{text[-right:]}"
+
+
+def _stream_supports_unicode(stream: object) -> bool:
+    enc = (getattr(stream, "encoding", None) or getattr(sys.stdout, "encoding", None) or "").lower()
+    return "utf" in enc
+
+
+class LiveProgress:
+    """Thread-safe visual terminal progress bar with heartbeat, live savings, active file, and ETA."""
+
+    SPINNER_UNI = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    SPINNER_ASCII = ("|", "/", "-", "\\")
+
+    def __init__(
+        self,
+        label: str,
+        total_items: int,
+        total_bytes: int = 0,
+        *,
+        enabled: bool = True,
+        show_savings: bool = False,
+        verbose_quiet_non_tty: bool = False,
+        stream: Optional[object] = None,
+        force_ansi: Optional[bool] = None,
+    ) -> None:
+        self.label = label
+        self.total_items = max(0, total_items)
+        self.total_bytes = max(0, total_bytes)
+        self.enabled = enabled
+        self.show_savings = show_savings
+        self.verbose_quiet_non_tty = verbose_quiet_non_tty
+        self.stream = stream if stream is not None else sys.stdout
+
+        is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.interactive = enabled and is_tty
+        if force_ansi is not None:
+            self.use_ansi = self.interactive and force_ansi
+        else:
+            self.use_ansi = self.interactive and (ANSI_ENABLED if self.stream is sys.stdout else False)
+        self.use_unicode = _stream_supports_unicode(self.stream)
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._heartbeat_thread: Optional[threading.Thread] = None
+
+        self.start_time = time.monotonic()
+        self.done_items = 0
+        self.done_bytes = 0
+        self.ok_count = 0
+        self.skip_count = 0
+        self.err_count = 0
+        self.orig_bytes_ok = 0
+        self.webp_bytes_ok = 0
+
+        self._active_files: List[str] = []
+        self._last_completed_file: str = ""
+        self._frame = 0
+        self._rendered_lines = 0
+        self._last_non_tty_time = 0.0
+        self._last_non_tty_pct = -10
+        self._closed = False
+
+        if self.interactive:
+            self._render_locked()
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name="renpy-webp-progress",
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.wait(0.15):
+            with self._lock:
+                if self._closed:
+                    break
+                self._frame += 1
+                self._render_locked()
+
+    def _write(self, s: str) -> None:
+        self.stream.write(s)  # type: ignore[attr-defined]
+        self.stream.flush()   # type: ignore[attr-defined]
+
+    def _term_width(self) -> int:
+        try:
+            cols = shutil.get_terminal_size((110, 30)).columns
+            return max(60, min(cols, 200))
+        except Exception:
+            return 110
+
+    def _bar_str(self, ratio: float, width: int) -> str:
+        clamped = max(0.0, min(1.0, ratio))
+        filled = int(round(clamped * width))
+        fill_ch = "█" if self.use_unicode else "#"
+        empty_ch = "░" if self.use_unicode else "-"
+        if self.use_ansi:
+            return f"\x1b[32m{fill_ch * filled}\x1b[90m{empty_ch * (width - filled)}\x1b[0m"
+        return (fill_ch * filled) + (empty_ch * (width - filled))
+
+    def _estimate_eta(self, elapsed: float) -> Optional[float]:
+        if self.done_items <= 0 or elapsed < 0.25:
+            return None
+        if self.done_items >= self.total_items:
+            return 0.0
+        eta_count = elapsed * (self.total_items - self.done_items) / self.done_items
+        if self.total_bytes > 0 and self.done_bytes > 0:
+            rem_bytes = max(0, self.total_bytes - self.done_bytes)
+            eta_bytes = elapsed * rem_bytes / self.done_bytes
+            return 0.75 * eta_bytes + 0.25 * eta_count
+        return eta_count
+
+    def _format_lines_locked(self, final: bool = False) -> List[str]:
+        cols = self._term_width()
+        max_line = cols - 1
+        elapsed = time.monotonic() - self.start_time
+
+        if self.total_items > 0:
+            ratio = self.done_items / self.total_items
+            pct = ratio * 100.0
+        else:
+            ratio = 1.0 if final else 0.0
+            pct = 100.0 if final else 0.0
+
+        if final:
+            icon = "✓" if self.use_unicode else "OK"
+            if self.use_ansi:
+                icon = f"\x1b[32m{icon}\x1b[0m"
+        else:
+            frames = self.SPINNER_UNI if self.use_unicode else self.SPINNER_ASCII
+            raw_icon = frames[self._frame % len(frames)]
+            icon = f"\x1b[36m{raw_icon}\x1b[0m" if self.use_ansi else raw_icon
+
+        speed_items = self.done_items / elapsed if elapsed >= 0.2 else 0.0
+        eta = self._estimate_eta(elapsed)
+        eta_str = (
+            f"осталось ~{format_duration(eta)}"
+            if (eta is not None and not final)
+            else ("готово" if final else "расчёт...")
+        )
+
+        bar_width = 24 if cols >= 108 else (18 if cols >= 88 else (12 if cols >= 72 else 8))
+        bar = self._bar_str(ratio, bar_width)
+
+        size_part = ""
+        if self.total_bytes > 0:
+            size_part = f" | {format_bytes(self.done_bytes)}/{format_bytes(self.total_bytes)}"
+
+        speed_part = f" | {speed_items:.1f} шт/с" if elapsed >= 0.3 and self.done_items > 0 else ""
+
+        def _build_line1(use_size: bool, use_speed: bool, use_eta: bool) -> str:
+            sp = size_part if use_size else ""
+            spd = speed_part if use_speed else ""
+            et = f" | {eta_str}" if use_eta else ""
+            return (
+                f"{icon} {self.label} [{bar}] {pct:5.1f}% "
+                f"| {self.done_items}/{self.total_items}{sp}{spd} "
+                f"| {format_duration(elapsed)}{et}"
+            )
+
+        line1 = _build_line1(True, True, True)
+        visible1 = re.sub(r"\x1b\[[0-9;]*m", "", line1)
+        if len(visible1) > max_line:
+            line1 = _build_line1(False, True, True)
+            visible1 = re.sub(r"\x1b\[[0-9;]*m", "", line1)
+        if len(visible1) > max_line:
+            line1 = _build_line1(False, False, True)
+            visible1 = re.sub(r"\x1b\[[0-9;]*m", "", line1)
+        if len(visible1) > max_line:
+            line1 = _build_line1(False, False, False)
+            visible1 = re.sub(r"\x1b\[[0-9;]*m", "", line1)
+
+        if not self.use_ansi:
+            if self.show_savings and self.orig_bytes_ok > 0:
+                saved_pct = (self.orig_bytes_ok - self.webp_bytes_ok) * 100.0 / self.orig_bytes_ok
+                delta_str = f"-{saved_pct:.1f}%" if saved_pct >= 0 else f"+{abs(saved_pct):.1f}%"
+                compact = f"{visible1} | {delta_str}"
+                if len(compact) <= max_line:
+                    return [compact]
+            return [truncate_middle(visible1, max_line)]
+
+        if self.show_savings:
+            if self.orig_bytes_ok > 0:
+                saved_pct = (self.orig_bytes_ok - self.webp_bytes_ok) * 100.0 / self.orig_bytes_ok
+                delta_str = f"-{saved_pct:.1f}%" if saved_pct >= 0 else f"+{abs(saved_pct):.1f}%"
+                sav_str = (
+                    f"Вес: {format_bytes(self.orig_bytes_ok)} -> {format_bytes(self.webp_bytes_ok)} "
+                    f"({delta_str})"
+                )
+            else:
+                sav_str = "Вес: расчёт..."
+
+            counters = f"OK: {self.ok_count}  проп: {self.skip_count}"
+            if self.err_count > 0:
+                counters += f"  ошиб: {self.err_count}"
+
+            if final:
+                cur_part = "завершено"
+            elif self._active_files:
+                extra = f" (+{len(self._active_files) - 1})" if len(self._active_files) > 1 else ""
+                cur_part = f"в работе: {self._active_files[0]}{extra}"
+            elif self._last_completed_file:
+                cur_part = f"файл: {self._last_completed_file}"
+            else:
+                cur_part = "подготовка..."
+
+            prefix2 = f"  {sav_str} | {counters} | "
+            avail = max(12, max_line - len(prefix2))
+            cur_trunc = truncate_middle(cur_part, avail)
+            line2 = f"  \x1b[90m{sav_str} | {counters} | {cur_trunc}\x1b[0m"
+            return [line1, line2]
+
+        if not final and (self._active_files or self._last_completed_file):
+            cur = self._active_files[0] if self._active_files else self._last_completed_file
+            avail = max(10, max_line - len(visible1) - 3)
+            if avail >= 14:
+                line1 = f"{line1} | \x1b[90m{truncate_middle(cur, avail)}\x1b[0m"
+        return [line1]
+
+    def _clear_locked(self) -> None:
+        if not self.interactive or self._rendered_lines == 0:
+            return
+        if self.use_ansi:
+            if self._rendered_lines > 1:
+                self._write(f"\x1b[{self._rendered_lines - 1}A")
+            buf = []
+            for idx in range(self._rendered_lines):
+                buf.append("\r\x1b[2K")
+                if idx < self._rendered_lines - 1:
+                    buf.append("\n")
+            if self._rendered_lines > 1:
+                buf.append(f"\x1b[{self._rendered_lines - 1}A")
+            self._write("".join(buf))
+        else:
+            self._write("\r" + (" " * (self._term_width() - 1)) + "\r")
+        self._rendered_lines = 0
+
+    def _render_locked(self, final: bool = False) -> None:
+        if not self.interactive:
+            return
+        lines = self._format_lines_locked(final=final)
+        if self.use_ansi:
+            buf: List[str] = []
+            if self._rendered_lines > 1:
+                buf.append(f"\x1b[{self._rendered_lines - 1}A")
+            for idx, line in enumerate(lines):
+                buf.append("\r\x1b[2K" + line)
+                if idx < len(lines) - 1:
+                    buf.append("\n")
+            extra = self._rendered_lines - len(lines)
+            for _ in range(extra):
+                buf.append("\n\r\x1b[2K")
+            if extra > 0:
+                buf.append(f"\x1b[{extra}A")
+            if final:
+                buf.append("\n")
+            self._write("".join(buf))
+            self._rendered_lines = 0 if final else len(lines)
+        else:
+            text = lines[0]
+            pad = max(0, self._term_width() - 1 - len(text))
+            end = "\n" if final else ""
+            self._write("\r" + text + (" " * pad) + end)
+            self._rendered_lines = 0 if final else 1
+
+    def start_item(self, rel_posix: str) -> None:
+        with self._lock:
+            self._active_files.append(rel_posix)
+
+    def advance(
+        self,
+        *,
+        rel_posix: str = "",
+        orig_bytes: int = 0,
+        webp_bytes: int = 0,
+        status: str = "converted",
+    ) -> None:
+        with self._lock:
+            if rel_posix and rel_posix in self._active_files:
+                self._active_files.remove(rel_posix)
+            if rel_posix:
+                self._last_completed_file = rel_posix
+
+            self.done_items += 1
+            self.done_bytes += max(0, orig_bytes)
+            if status == "converted":
+                self.ok_count += 1
+                self.orig_bytes_ok += max(0, orig_bytes)
+                self.webp_bytes_ok += max(0, webp_bytes)
+            elif status == "skipped":
+                self.skip_count += 1
+            elif status == "error":
+                self.err_count += 1
+
+            if self.interactive:
+                self._render_locked()
+            elif self.enabled and self.total_items > 0 and not self.verbose_quiet_non_tty:
+                now = time.monotonic()
+                pct = int((self.done_items * 100) / self.total_items)
+                should_emit = (
+                    self.done_items == self.total_items
+                    or (pct >= self._last_non_tty_pct + 10)
+                    or (now - self._last_non_tty_time >= 2.0)
+                )
+                if should_emit:
+                    self._last_non_tty_time = now
+                    self._last_non_tty_pct = pct
+                    elapsed = now - self.start_time
+                    eta = self._estimate_eta(elapsed)
+                    eta_s = f" | осталось ~{format_duration(eta)}" if eta is not None else ""
+                    speed_s = f" | {self.done_items / elapsed:.1f} шт/с" if elapsed >= 0.2 else ""
+                    sav = ""
+                    if self.show_savings and self.orig_bytes_ok > 0:
+                        sp = (self.orig_bytes_ok - self.webp_bytes_ok) * 100.0 / self.orig_bytes_ok
+                        delta_s = f"-{sp:.1f}%" if sp >= 0 else f"+{abs(sp):.1f}%"
+                        sav = (
+                            f" | {format_bytes(self.orig_bytes_ok)} -> "
+                            f"{format_bytes(self.webp_bytes_ok)} ({delta_s})"
+                        )
+                    self._write(
+                        f"  {self.label} [{pct:3d}%] {self.done_items}/{self.total_items}"
+                        f"{speed_s} | {format_duration(elapsed)}{eta_s}{sav}\n"
+                    )
+
+    def log(self, message: str) -> None:
+        """Print a message cleanly above the live progress bar."""
+        with self._lock:
+            if self.interactive:
+                self._clear_locked()
+                self._write(message + "\n")
+                if not self._closed:
+                    self._render_locked()
+            else:
+                self._write(message + "\n")
+
+    def close(self, aborted: bool = False) -> None:
+        self._stop_event.set()
+        if self._heartbeat_thread is not None:
+            self._heartbeat_thread.join(timeout=1.0)
+            self._heartbeat_thread = None
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self.interactive:
+                if aborted:
+                    self._clear_locked()
+                else:
+                    self._render_locked(final=True)
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -310,6 +720,7 @@ def get_exclusion_reason(rel_posix: str, cfg: RunConfig) -> Optional[str]:
 
 def scan_game_directory(
     cfg: RunConfig,
+    on_scan_tick: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[
     Dict[str, ImageAsset],
     List[Path],
@@ -325,6 +736,7 @@ def scan_game_directory(
     rpyc_files: List[Path] = []
     rpa_files: List[Path] = []
     warnings: List[WarningItem] = []
+    seen_files = 0
 
     for root, dirs, files in os.walk(game_dir):
         root_path = Path(root)
@@ -333,6 +745,7 @@ def scan_game_directory(
             d for d in dirs if d.lower() not in ALWAYS_EXCLUDED_DIRS
         )
         for fname in sorted(files):
+            seen_files += 1
             fpath = root_path / fname
             ext = fpath.suffix.lower()
             rel_posix = normalize_rel_posix(fpath, game_dir)
@@ -369,6 +782,9 @@ def scan_game_directory(
                 rpyc_files.append(fpath)
             elif ext == ".rpa":
                 rpa_files.append(fpath)
+
+            if on_scan_tick is not None and seen_files % 250 == 0:
+                on_scan_tick(len(assets), len(script_files))
 
     # Detect collisions with already-existing .webp files
     for asset in assets.values():
@@ -671,6 +1087,7 @@ def analyze_scripts(
     cfg: RunConfig,
     assets: Dict[str, ImageAsset],
     script_files: List[Path],
+    progress: Optional[LiveProgress] = None,
 ) -> Tuple[
     Dict[str, List[ScriptEdit]],
     UnionFind,
@@ -698,12 +1115,16 @@ def analyze_scripts(
 
     for script_path in script_files:
         rpy_rel = normalize_rel_posix(script_path, cfg.game_dir)
+        if progress is not None:
+            progress.start_item(rpy_rel)
         try:
             text, encoding = read_text_preserving_format(script_path)
         except Exception as exc:
             warnings.append(
                 WarningItem("script_read_error", f"Не удалось прочитать скрипт: {exc}", rpy_rel)
             )
+            if progress is not None:
+                progress.advance(rel_posix=rpy_rel, status="error")
             continue
 
         cached_scripts[rpy_rel] = (text, encoding)
@@ -868,6 +1289,9 @@ def analyze_scripts(
                     )
                 )
 
+        if progress is not None:
+            progress.advance(rel_posix=rpy_rel, status="converted")
+
     if has_build_classify_img and not has_build_classify_webp:
         warnings.append(
             WarningItem(
@@ -881,16 +1305,27 @@ def analyze_scripts(
 
 
 def is_gui_or_flat_png(asset: ImageAsset, img: "Image.Image", ui_max_dim: int) -> bool:
-    """Heuristic for `balanced` mode: decide whether a PNG should use lossless WebP."""
-    parts_lower = asset.rel_key.split("/")[:-1]
-    if any(p in GUI_DIR_NAMES for p in parts_lower):
-        return True
+    """Heuristic for `balanced` mode: decide whether a PNG should use lossless WebP.
+
+    Keeps icons, buttons, textboxes, paletted images, and flat graphics (<= 256 colors)
+    100% lossless, while letting full-screen photographic backgrounds inside `gui/`
+    (such as 1920x1080 `gui/main_menu.png`) use fast high-quality lossy WebP.
+    """
     w, h = img.size
     if max(w, h) <= ui_max_dim:
         return True
     if img.mode in ("1", "P"):
         return True
-    # Fast check: returns None as soon as > 256 unique colors are encountered
+
+    parts_lower = asset.rel_key.split("/")[:-1]
+    in_gui = any(p in GUI_DIR_NAMES for p in parts_lower)
+    if in_gui:
+        # Keep UI strips (e.g. textbox 1280x185, bars, buttons) and medium frames lossless,
+        # but avoid forcing slow lossless on huge full-screen photographic menu backgrounds.
+        if min(w, h) <= ui_max_dim or (w * h) <= (ui_max_dim * 2) ** 2:
+            return True
+
+    # Fast C check: returns None immediately once > 256 unique colors are seen
     try:
         if img.getcolors(maxcolors=256) is not None:
             return True
@@ -1014,7 +1449,7 @@ def convert_single_image(asset: ImageAsset, cfg: RunConfig) -> ConversionOutcome
 
         if use_lossless:
             save_kwargs["lossless"] = True
-            save_kwargs["quality"] = 100
+            save_kwargs["quality"] = LOSSLESS_EFFORT_BY_METHOD.get(cfg.method, 75)
             save_kwargs["exact"] = cfg.exact
             mode_used = "lossless"
         else:
@@ -1219,8 +1654,26 @@ def run_optimizer(cfg: RunConfig) -> Dict[str, object]:
     print()
 
     # 1. Scan game/
-    assets, script_files, _rpyc_files, _rpa_files, warnings = scan_game_directory(cfg)
-    print(f"[1/4] Найдено изображений JPG/PNG: {len(assets)}, скриптов .rpy/.rpym: {len(script_files)}")
+    scan_tty = cfg.show_progress and sys.stdout.isatty()
+    scan_t0 = time.monotonic()
+
+    def _on_scan_tick(img_cnt: int, scr_cnt: int) -> None:
+        if scan_tty:
+            sys.stdout.write(
+                f"\r[1/4] Сканирование game/... найдено: {img_cnt} картинок, {scr_cnt} скриптов   "
+            )
+            sys.stdout.flush()
+
+    assets, script_files, _rpyc_files, _rpa_files, warnings = scan_game_directory(
+        cfg, on_scan_tick=_on_scan_tick if scan_tty else None
+    )
+    scan_dt = time.monotonic() - scan_t0
+    if scan_tty:
+        sys.stdout.write("\r\x1b[2K" if ANSI_ENABLED else "\r" + " " * 78 + "\r")
+    print(
+        f"[1/4] Найдено изображений JPG/PNG: {len(assets)}, скриптов .rpy/.rpym: {len(script_files)} "
+        f"({scan_dt:.2f} сек)"
+    )
 
     if not assets:
         print("Подходящих изображений JPG/PNG не найдено. Завершение.")
@@ -1238,83 +1691,131 @@ def run_optimizer(cfg: RunConfig) -> Dict[str, object]:
         }
 
     # 2. Analyze scripts & build atomic groups
-    edits_by_file, uf, script_warnings, cached_scripts = analyze_scripts(cfg, assets, script_files)
+    script_progress = LiveProgress(
+        "[2/4] Анализ скриптов",
+        len(script_files),
+        enabled=cfg.show_progress and len(script_files) > 0,
+    )
+    try:
+        edits_by_file, uf, script_warnings, cached_scripts = analyze_scripts(
+            cfg, assets, script_files, progress=script_progress if script_files else None
+        )
+    finally:
+        script_progress.close()
     warnings.extend(script_warnings)
 
     multi_groups = [m for m in uf.groups().values() if len(m) > 1]
     total_candidate_refs = sum(len(v) for v in edits_by_file.values())
     print(
-        f"[2/4] Анализ скриптов завершён: найдено ссылок {total_candidate_refs} "
+        f"      Найдено ссылок в .rpy: {total_candidate_refs} "
         f"(атомарных групп шаблонов/переводов: {len(multi_groups)})"
     )
 
     # 3. Convert images (or fast-dry-run simulate)
     outcomes: Dict[str, ConversionOutcome] = {}
-    asset_list = list(assets.values())
+    work_assets: List[ImageAsset] = []
+
+    # Pre-filter excluded/mode-skipped assets so worker threads & ETA track real conversion work
+    for asset in assets.values():
+        if asset.excluded_reason is not None:
+            outcomes[asset.rel_key] = ConversionOutcome(
+                rel_key=asset.rel_key,
+                rel_posix=asset.rel_posix,
+                target_rel_posix=asset.target_rel_posix,
+                orig_size=asset.orig_size,
+                status="skipped",
+                reason=asset.excluded_reason,
+            )
+        elif cfg.mode == "lossless" and asset.ext in (".jpg", ".jpeg"):
+            outcomes[asset.rel_key] = ConversionOutcome(
+                rel_key=asset.rel_key,
+                rel_posix=asset.rel_posix,
+                target_rel_posix=asset.target_rel_posix,
+                orig_size=asset.orig_size,
+                status="skipped",
+                reason="lossless_mode_skips_jpg",
+            )
+        else:
+            work_assets.append(asset)
+
+    # Longest-Processing-Time-first (largest files first) eliminates idle thread tail latency
+    work_assets.sort(key=lambda a: a.orig_size, reverse=True)
+    total_work_bytes = sum(a.orig_size for a in work_assets)
+    pre_skipped = len(outcomes)
 
     if cfg.fast_dry_run:
-        for asset in asset_list:
-            if asset.excluded_reason is not None:
-                outcomes[asset.rel_key] = ConversionOutcome(
-                    rel_key=asset.rel_key,
-                    rel_posix=asset.rel_posix,
-                    target_rel_posix=asset.target_rel_posix,
-                    orig_size=asset.orig_size,
-                    status="skipped",
-                    reason=asset.excluded_reason,
-                )
-            elif cfg.mode == "lossless" and asset.ext in (".jpg", ".jpeg"):
-                outcomes[asset.rel_key] = ConversionOutcome(
-                    rel_key=asset.rel_key,
-                    rel_posix=asset.rel_posix,
-                    target_rel_posix=asset.target_rel_posix,
-                    orig_size=asset.orig_size,
-                    status="skipped",
-                    reason="lossless_mode_skips_jpg",
-                )
-            else:
-                outcomes[asset.rel_key] = ConversionOutcome(
-                    rel_key=asset.rel_key,
-                    rel_posix=asset.rel_posix,
-                    target_rel_posix=asset.target_rel_posix,
-                    orig_size=asset.orig_size,
-                    webp_size=max(0, asset.orig_size - 1),
-                    mode_used="simulated",
-                    status="converted",
-                )
-    else:
-        print(f"[3/4] Конвертация изображений в WebP (потоков: {cfg.workers})...")
+        for asset in work_assets:
+            outcomes[asset.rel_key] = ConversionOutcome(
+                rel_key=asset.rel_key,
+                rel_posix=asset.rel_posix,
+                target_rel_posix=asset.target_rel_posix,
+                orig_size=asset.orig_size,
+                webp_size=max(0, asset.orig_size - 1),
+                mode_used="simulated",
+                status="converted",
+            )
+    elif work_assets:
+        extra_skip = f", пропущено заранее: {pre_skipped}" if pre_skipped else ""
+        print(
+            f"[3/4] Конвертация в WebP: {len(work_assets)} файлов "
+            f"({format_bytes(total_work_bytes)}), потоков: {cfg.workers}{extra_skip}"
+        )
+        conv_progress = LiveProgress(
+            "[3/4] Конвертация",
+            len(work_assets),
+            total_work_bytes,
+            enabled=cfg.show_progress,
+            show_savings=True,
+            verbose_quiet_non_tty=cfg.verbose,
+        )
         done_count = 0
-        total_count = len(asset_list)
+        total_count = len(work_assets)
+        aborted = False
+
+        def _convert_worker(item: ImageAsset) -> ConversionOutcome:
+            conv_progress.start_item(item.rel_posix)
+            return convert_single_image(item, cfg)
+
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.workers) as executor:
                 future_map = {
-                    executor.submit(convert_single_image, asset, cfg): asset
-                    for asset in asset_list
+                    executor.submit(_convert_worker, asset): asset
+                    for asset in work_assets
                 }
                 for fut in concurrent.futures.as_completed(future_map):
                     outcome = fut.result()
                     outcomes[outcome.rel_key] = outcome
                     done_count += 1
+                    conv_progress.advance(
+                        rel_posix=outcome.rel_posix,
+                        orig_bytes=outcome.orig_size,
+                        webp_bytes=outcome.webp_size,
+                        status=outcome.status,
+                    )
                     if cfg.verbose:
                         if outcome.status == "converted":
                             pct = (outcome.orig_size - outcome.webp_size) * 100.0 / max(1, outcome.orig_size)
-                            print(
+                            conv_progress.log(
                                 f"  [{done_count}/{total_count}] {outcome.rel_posix} -> .webp "
                                 f"({outcome.mode_used}, {format_bytes(outcome.orig_size)} -> "
                                 f"{format_bytes(outcome.webp_size)}, -{pct:.1f}%)"
                             )
                         else:
-                            print(
+                            conv_progress.log(
                                 f"  [{done_count}/{total_count}] SKIP {outcome.rel_posix} ({outcome.reason})"
                             )
-                    elif done_count == total_count or done_count % 50 == 0:
-                        print(f"  Обработано {done_count}/{total_count}...")
         except KeyboardInterrupt:
+            aborted = True
+            conv_progress.close(aborted=True)
             print("\n[ПРЕДУПРЕЖДЕНИЕ] Прервано пользователем, очистка временных файлов...")
             for o in outcomes.values():
                 cleanup_temp_file(o)
             raise
+        finally:
+            if not aborted:
+                conv_progress.close()
+    else:
+        print(f"[3/4] Нет файлов для конвертации (пропущено заранее: {pre_skipped}).")
 
     # Evaluate atomic groups & size guard
     accepted_keys, group_warnings = evaluate_groups(uf, outcomes, cfg.min_savings)
@@ -1333,87 +1834,103 @@ def run_optimizer(cfg: RunConfig) -> Dict[str, object]:
     total_refs_updated = sum(len(v) for v in accepted_edits_by_file.values())
 
     if not cfg.dry_run:
-        print(f"[4/4] Применение изменений: WebP файлов = {len(accepted_keys)}, скриптов к обновлению = {len(accepted_edits_by_file)}...")
-
-        # (a) Move temp .webp files into final target paths
-        placed_webps: List[Path] = []
+        total_apply_ops = len(accepted_keys) + len(accepted_edits_by_file) + len(accepted_keys)
+        apply_progress = LiveProgress(
+            "[4/4] Применение",
+            total_apply_ops,
+            enabled=cfg.show_progress and total_apply_ops > 0,
+        )
         try:
+            # (a) Move temp .webp files into final target paths
+            placed_webps: List[Path] = []
+            try:
+                for key in sorted(accepted_keys):
+                    asset = assets[key]
+                    outcome = outcomes[key]
+                    assert outcome.temp_path is not None
+                    apply_progress.start_item(asset.target_rel_posix)
+                    os.replace(outcome.temp_path, asset.target_abs_path)
+                    outcome.temp_path = None
+                    placed_webps.append(asset.target_abs_path)
+                    apply_progress.advance(rel_posix=asset.target_rel_posix, status="converted")
+            except Exception as exc:
+                for o in outcomes.values():
+                    cleanup_temp_file(o)
+                raise RuntimeError(f"Ошибка при сохранении WebP файла: {exc}") from exc
+
+            # (b) Patch .rpy / .rpym scripts
+            for rpy_rel, edits in sorted(accepted_edits_by_file.items()):
+                script_path = game_dir / Path(*rpy_rel.split("/"))
+                apply_progress.start_item(rpy_rel)
+                text, encoding = cached_scripts[rpy_rel]
+                new_text = apply_script_edits(text, edits)
+                if new_text != text:
+                    if cfg.backup_dir is not None:
+                        backup_file(script_path, game_dir, cfg.backup_dir)
+                    write_text_atomic(script_path, new_text, encoding)
+                    scripts_modified += 1
+
+                    # Handle companion .rpyc file
+                    rpyc_ext = ".rpyc" if script_path.suffix.lower() == ".rpy" else ".rpymc"
+                    rpyc_path = script_path.with_suffix(rpyc_ext)
+                    if rpyc_path.exists():
+                        if cfg.clean_rpyc:
+                            if cfg.backup_dir is not None:
+                                backup_file(rpyc_path, game_dir, cfg.backup_dir)
+                            try:
+                                rpyc_path.unlink()
+                            except OSError as exc:
+                                warnings.append(
+                                    WarningItem("rpyc_clean", f"Не удалось удалить {rpyc_path.name}: {exc}", rpy_rel)
+                                )
+                        else:
+                            # Ensure .rpy mtime is strictly newer than .rpyc so Ren'Py recompiles it
+                            try:
+                                rpyc_mtime = rpyc_path.stat().st_mtime
+                                rpy_mtime = script_path.stat().st_mtime
+                                if rpy_mtime <= rpyc_mtime:
+                                    new_mtime = rpyc_mtime + 2.0
+                                    os.utime(script_path, (new_mtime, new_mtime))
+                            except OSError:
+                                pass
+                apply_progress.advance(rel_posix=rpy_rel, status="converted")
+
+            # (c) Backup and remove original JPG/PNG files (unless --keep-originals)
             for key in sorted(accepted_keys):
                 asset = assets[key]
-                outcome = outcomes[key]
-                assert outcome.temp_path is not None
-                os.replace(outcome.temp_path, asset.target_abs_path)
-                outcome.temp_path = None
-                placed_webps.append(asset.target_abs_path)
-        except Exception as exc:
-            # Clean up any leftover temp files
-            for o in outcomes.values():
-                cleanup_temp_file(o)
-            raise RuntimeError(f"Ошибка при сохранении WebP файла: {exc}") from exc
-
-        # (b) Patch .rpy / .rpym scripts
-        for rpy_rel, edits in sorted(accepted_edits_by_file.items()):
-            script_path = game_dir / Path(*rpy_rel.split("/"))
-            text, encoding = cached_scripts[rpy_rel]
-            new_text = apply_script_edits(text, edits)
-            if new_text != text:
+                apply_progress.start_item(asset.rel_posix)
                 if cfg.backup_dir is not None:
-                    backup_file(script_path, game_dir, cfg.backup_dir)
-                write_text_atomic(script_path, new_text, encoding)
-                scripts_modified += 1
-
-                # Handle companion .rpyc file
-                rpyc_ext = ".rpyc" if script_path.suffix.lower() == ".rpy" else ".rpymc"
-                rpyc_path = script_path.with_suffix(rpyc_ext)
-                if rpyc_path.exists():
-                    if cfg.clean_rpyc:
-                        if cfg.backup_dir is not None:
-                            backup_file(rpyc_path, game_dir, cfg.backup_dir)
-                        try:
-                            rpyc_path.unlink()
-                        except OSError as exc:
-                            warnings.append(
-                                WarningItem("rpyc_clean", f"Не удалось удалить {rpyc_path.name}: {exc}", rpy_rel)
-                            )
-                    else:
-                        # Ensure .rpy mtime is strictly newer than .rpyc so Ren'Py recompiles it
-                        try:
-                            rpyc_mtime = rpyc_path.stat().st_mtime
-                            rpy_mtime = script_path.stat().st_mtime
-                            if rpy_mtime <= rpyc_mtime:
-                                new_mtime = rpyc_mtime + 2.0
-                                os.utime(script_path, (new_mtime, new_mtime))
-                        except OSError:
-                            pass
-
-        # (c) Backup and remove original JPG/PNG files (unless --keep-originals)
-        for key in sorted(accepted_keys):
-            asset = assets[key]
-            if cfg.backup_dir is not None:
-                backup_file(asset.abs_path, game_dir, cfg.backup_dir)
-            if not cfg.keep_originals:
-                try:
-                    asset.abs_path.unlink()
-                except OSError as exc:
-                    warnings.append(
-                        WarningItem(
-                            "delete_original",
-                            f"WebP создан, но не удалось удалить оригинал '{asset.rel_posix}': {exc}",
-                            asset.rel_posix,
-                        )
-                    )
-
-        # (d) Optional bytecode cache cleanup
-        if cfg.clean_cache:
-            cache_dir = game_dir / "cache"
-            if cache_dir.is_dir():
-                for bfile in cache_dir.glob("bytecode*.rpyb"):
+                    backup_file(asset.abs_path, game_dir, cfg.backup_dir)
+                if not cfg.keep_originals:
                     try:
-                        bfile.unlink()
+                        asset.abs_path.unlink()
                     except OSError as exc:
                         warnings.append(
-                            WarningItem("cache_clean", f"Не удалось удалить кэш {bfile.name}: {exc}")
+                            WarningItem(
+                                "delete_original",
+                                f"WebP создан, но не удалось удалить оригинал '{asset.rel_posix}': {exc}",
+                                asset.rel_posix,
+                            )
                         )
+                apply_progress.advance(rel_posix=asset.rel_posix, status="converted")
+
+            # (d) Optional bytecode cache cleanup
+            if cfg.clean_cache:
+                cache_dir = game_dir / "cache"
+                if cache_dir.is_dir():
+                    for bfile in cache_dir.glob("bytecode*.rpyb"):
+                        try:
+                            bfile.unlink()
+                        except OSError as exc:
+                            warnings.append(
+                                WarningItem("cache_clean", f"Не удалось удалить кэш {bfile.name}: {exc}")
+                            )
+        finally:
+            apply_progress.close()
+        print(
+            f"      Применено: WebP файлов = {len(accepted_keys)}, "
+            f"обновлено скриптов = {scripts_modified}"
+        )
     else:
         scripts_modified = len(accepted_edits_by_file)
         if cfg.verbose and accepted_edits_by_file:
@@ -1591,10 +2108,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
     parser.add_argument(
         "--method",
         type=int,
-        default=6,
+        default=4,
         choices=range(0, 7),
         metavar="{0..6}",
-        help="Усилие сжатия libwebp (0 = быстро, 6 = минимальный вес при лучшем качестве, по умолчанию: 6).",
+        help=(
+            "Усилие сжатия libwebp (0 = максимально быстро, 4 = оптимальный баланс скорости и веса [по умолчанию], "
+            "6 = максимальное сжатие, но в 10-15x медленнее на RGBA/lossless)."
+        ),
     )
     parser.add_argument(
         "--no-exact",
@@ -1673,6 +2193,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
         action="store_true",
         help="Подробный вывод по каждому файлу.",
     )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Отключить визуальный прогрессбар.",
+    )
 
     ns = parser.parse_args(argv)
 
@@ -1709,6 +2234,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
         workers=ns.workers,
         report_path=ns.report,
         verbose=ns.verbose,
+        show_progress=not ns.no_progress,
     )
 
 
