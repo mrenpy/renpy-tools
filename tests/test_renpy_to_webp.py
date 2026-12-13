@@ -510,6 +510,69 @@ class FullIntegrationTests(unittest.TestCase):
             self.assertEqual(conv_map["gui/main_menu.png"]["mode"], "lossy")
             self.assertEqual(conv_map["gui/textbox.png"]["mode"], "lossless")
 
+    def test_implicit_images_dir_resolution_exact_template_and_inline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            game = Path(td) / "game"
+            (game / "images" / "Actions").mkdir(parents=True)
+            (game / "images" / "icons").mkdir(parents=True)
+            make_noisy_rgb_image(400, 300, seed=41).save(game / "images" / "Actions" / "A1_gather_happy_1.png", "PNG")
+            make_noisy_rgb_image(400, 300, seed=42).save(game / "images" / "Actions" / "A1_gather_happy_2.png", "PNG")
+            make_flat_ui_png(64, 64).save(game / "images" / "icons" / "star.png", "PNG", compress_level=1)
+
+            (game / "Actions.rpy").write_text(
+                'image a1 = "Actions/A1_gather_happy_1.png"\n'
+                'image a_tpl = "Actions/A1_gather_happy_%d.png"\n'
+                'label start:\n'
+                '    e "Бонус {image=icons/star.png}!"\n',
+                encoding="utf-8",
+            )
+
+            cfg = r2w.RunConfig(game_dir=game, mode="balanced")
+            report = r2w.run_optimizer(cfg)
+
+            self.assertEqual(report["converted_count"], 3)
+            self.assertEqual(report["references_updated"], 3)
+            self.assertFalse(any(w["category"] == "partial_path" for w in report["warnings"]))
+
+            updated = (game / "Actions.rpy").read_text(encoding="utf-8")
+            self.assertIn('"Actions/A1_gather_happy_1.webp"', updated)
+            self.assertIn('"Actions/A1_gather_happy_%d.webp"', updated)
+            self.assertIn('{image=icons/star.webp}', updated)
+
+    def test_large_paletted_png_uses_lossy_and_strips_redundant_srgb_icc(self) -> None:
+        from PIL import ImageCms
+
+        with tempfile.TemporaryDirectory() as td:
+            game = Path(td) / "game"
+            (game / "images" / "Actions").mkdir(parents=True)
+
+            # Large 256-color indexed P-mode PNG (like pngquant output) with embedded sRGB ICC profile
+            srgb_bytes = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+            photo = make_noisy_rgb_image(640, 360, seed=51)
+            paletted = photo.quantize(colors=256)
+            paletted.save(game / "images" / "Actions" / "frame_1.png", "PNG", icc_profile=srgb_bytes)
+
+            # Large ultra-flat 4-color mask -> should still stay lossless
+            flat_mask = Image.new("RGB", (640, 360), (0, 0, 0))
+            for x in range(100, 300):
+                for y in range(100, 200):
+                    flat_mask.putpixel((x, y), (255, 255, 255))
+            flat_mask.save(game / "images" / "Actions" / "mask.png", "PNG", compress_level=1)
+
+            cfg = r2w.RunConfig(game_dir=game, mode="balanced")
+            report = r2w.run_optimizer(cfg)
+            conv_map = {item["source"]: item for item in report["converted_files"]}
+
+            # Large 256-color indexed render must go to lossy (high compression), NOT lossless!
+            self.assertEqual(conv_map["images/Actions/frame_1.png"]["mode"], "lossy")
+            # Flat 2-color mask stays lossless
+            self.assertEqual(conv_map["images/Actions/mask.png"]["mode"], "lossless")
+
+            # Verify redundant sRGB ICCP chunk was stripped from output WebP by default
+            raw_webp = (game / "images" / "Actions" / "frame_1.webp").read_bytes()
+            self.assertNotIn(b"ICCP", raw_webp[:200])
+            self.assertNotIn(b"VP8X", raw_webp[:40])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

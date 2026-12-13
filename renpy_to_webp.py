@@ -38,9 +38,10 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:
-    from PIL import Image, features as pil_features
+    from PIL import Image, ImageCms, features as pil_features
 except ImportError:
     Image = None  # type: ignore[assignment]
+    ImageCms = None  # type: ignore[assignment]
     pil_features = None  # type: ignore[assignment]
 
 
@@ -88,6 +89,18 @@ LOSSLESS_EFFORT_BY_METHOD = {
 }
 
 ANSI_ENABLED = False
+
+# Thread-safe cache for ICC profile classification: bytes -> (is_srgb, color_space_upper)
+_ICC_CACHE_LOCK = threading.Lock()
+_ICC_CLASS_CACHE: Dict[bytes, Tuple[bool, str]] = {}
+_SRGB_PROBES = (
+    (32, 32, 32),
+    (128, 128, 128),
+    (192, 192, 192),
+    (220, 60, 40),
+    (40, 200, 60),
+    (40, 80, 220),
+)
 
 # Matches printf placeholders like %s, %d, %02d, %(name)s
 PRINTF_PLACEHOLDER_RE = re.compile(
@@ -193,6 +206,7 @@ class RunConfig:
     report_path: Optional[Path] = None
     verbose: bool = False
     show_progress: bool = True
+    keep_icc: bool = False
 
 
 class UnionFind:
@@ -1062,13 +1076,29 @@ def looks_like_dialogue_sentence(s: str) -> bool:
     return False
 
 
+def resolve_asset_key(norm_key: str, assets: Dict[str, ImageAsset]) -> Optional[str]:
+    """Resolve a `.rpy` image path using Ren'Py's built-in search order: `game/` then `game/images/`."""
+    if norm_key in assets:
+        return norm_key
+    if not norm_key.startswith("images/"):
+        img_key = f"images/{norm_key}"
+        if img_key in assets:
+            return img_key
+    return None
+
+
 def asset_key_matches_template(rel_key: str, tpl_re: re.Pattern[str]) -> bool:
-    """Match either the direct path relative to `game/` or its `tl/<lang>/` override subpath."""
+    """Match direct `game/` path, implicit `game/images/` subpath, or `tl/<lang>/` overrides."""
     if tpl_re.match(rel_key):
+        return True
+    if rel_key.startswith("images/") and tpl_re.match(rel_key[7:]):
         return True
     parts = rel_key.split("/", 2)
     if len(parts) == 3 and parts[0] == "tl":
-        if tpl_re.match(parts[2]):
+        sub = parts[2]
+        if tpl_re.match(sub):
+            return True
+        if sub.startswith("images/") and tpl_re.match(sub[7:]):
             return True
     return False
 
@@ -1156,7 +1186,8 @@ def analyze_scripts(
                 if not ext_info:
                     continue
                 norm_tag = normalize_script_path(tag_trimmed, is_raw).lower()
-                if norm_tag in assets:
+                resolved_tag_key = resolve_asset_key(norm_tag, assets)
+                if resolved_tag_key is not None:
                     e_start, e_end, old_ext = ext_info
                     abs_start = tok.content_start + tag_m.start(1) + e_start
                     abs_end = tok.content_start + tag_m.start(1) + e_end
@@ -1170,7 +1201,7 @@ def analyze_scripts(
                             new_ext=".webp",
                             kind="inline_tag",
                             matched_display=tag_trimmed,
-                            group_key=norm_tag,
+                            group_key=resolved_tag_key,
                         )
                     )
 
@@ -1202,7 +1233,9 @@ def analyze_scripts(
             norm_key = norm_path.lower()
 
             # 3a) Exact path match (checked BEFORE template matching in case filename contains '[' or '{')
-            if norm_key in assets:
+            # Resolves both `game/<path>` and Ren'Py's implicit `game/images/<path>`
+            resolved_key = resolve_asset_key(norm_key, assets)
+            if resolved_key is not None:
                 edits_by_file[rpy_rel].append(
                     ScriptEdit(
                         rpy_rel_posix=rpy_rel,
@@ -1213,7 +1246,7 @@ def analyze_scripts(
                         new_ext=".webp",
                         kind="exact",
                         matched_display=stripped,
-                        group_key=norm_key,
+                        group_key=resolved_key,
                     )
                 )
                 continue
@@ -1307,40 +1340,113 @@ def analyze_scripts(
 def is_gui_or_flat_png(asset: ImageAsset, img: "Image.Image", ui_max_dim: int) -> bool:
     """Heuristic for `balanced` mode: decide whether a PNG should use lossless WebP.
 
-    Keeps icons, buttons, textboxes, paletted images, and flat graphics (<= 256 colors)
-    100% lossless, while letting full-screen photographic backgrounds inside `gui/`
-    (such as 1920x1080 `gui/main_menu.png`) use fast high-quality lossy WebP.
+    Keeps small icons/buttons, GUI strips/frames, 1-bit masks, and ultra-flat graphics
+    (<= 32 colors) 100% lossless, while sending large HD renders/sprites — including
+    8-bit indexed (`mode="P"`, e.g. pngquant) animation frames and full-screen menu
+    backgrounds — to fast high-quality lossy WebP (with lossless alpha).
     """
     w, h = img.size
     if max(w, h) <= ui_max_dim:
         return True
-    if img.mode in ("1", "P"):
+    if img.mode == "1":
         return True
 
     parts_lower = asset.rel_key.split("/")[:-1]
     in_gui = any(p in GUI_DIR_NAMES for p in parts_lower)
     if in_gui:
         # Keep UI strips (e.g. textbox 1280x185, bars, buttons) and medium frames lossless,
-        # but avoid forcing slow lossless on huge full-screen photographic menu backgrounds.
+        # but avoid forcing lossless on huge full-screen photographic menu backgrounds.
         if min(w, h) <= ui_max_dim or (w * h) <= (ui_max_dim * 2) ** 2:
             return True
 
-    # Fast C check: returns None immediately once > 256 unique colors are seen
+    # Only treat genuinely flat/simple masks or overlays (<= 32 unique colors) as lossless.
+    # Avoids trapping 256-color pngquant/PNG-8 HD renders and animation frames in lossless.
     try:
-        if img.getcolors(maxcolors=256) is not None:
+        if img.getcolors(maxcolors=32) is not None:
             return True
     except Exception:
         pass
     return False
 
 
-def prepare_image_for_webp(img: "Image.Image") -> Tuple["Image.Image", bool]:
-    """Convert image to WebP-compatible mode (`RGB` or `RGBA`), stripping redundant opaque alpha.
+def classify_icc_profile(icc_bytes: bytes) -> Tuple[bool, str]:
+    """Classify an ICC profile as `(is_standard_srgb, color_space_upper)` (cached)."""
+    with _ICC_CACHE_LOCK:
+        cached = _ICC_CLASS_CACHE.get(icc_bytes)
+    if cached is not None:
+        return cached
+
+    result = (True, "UNKNOWN")
+    if ImageCms is not None and Image is not None:
+        try:
+            prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
+            cs = str(prof.profile.xcolor_space).strip().upper()
+            if cs == "RGB":
+                srgb = ImageCms.createProfile("sRGB")
+                xform = ImageCms.buildTransformFromOpenProfiles(prof, srgb, "RGB", "RGB")
+                probe_img = Image.new("RGB", (len(_SRGB_PROBES), 1))
+                for idx, rgb in enumerate(_SRGB_PROBES):
+                    probe_img.putpixel((idx, 0), rgb)
+                converted = ImageCms.applyTransform(probe_img, xform)
+                max_diff = 0
+                for idx, rgb in enumerate(_SRGB_PROBES):
+                    out_rgb = converted.getpixel((idx, 0))
+                    max_diff = max(
+                        max_diff,
+                        abs(out_rgb[0] - rgb[0]),
+                        abs(out_rgb[1] - rgb[1]),
+                        abs(out_rgb[2] - rgb[2]),
+                    )
+                result = (max_diff <= 2, cs)
+            else:
+                result = (False, cs)
+        except Exception:
+            result = (True, "UNKNOWN")
+
+    with _ICC_CACHE_LOCK:
+        _ICC_CLASS_CACHE[icc_bytes] = result
+    return result
+
+
+def convert_to_srgb_pixels(img: "Image.Image", icc_bytes: bytes) -> "Image.Image":
+    """Bake non-sRGB ICC color profiles (CMYK, Linear RGB, Display P3, Adobe RGB) into sRGB pixels."""
+    if ImageCms is None or Image is None or not icc_bytes:
+        return img
+    is_srgb, cs = classify_icc_profile(icc_bytes)
+    if is_srgb:
+        return img
+    try:
+        src_prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
+        srgb_prof = ImageCms.createProfile("sRGB")
+        if cs == "CMYK" and img.mode == "CMYK":
+            return ImageCms.profileToProfile(img, src_prof, srgb_prof, outputMode="RGB")
+        if cs == "RGB" and img.mode == "RGB":
+            return ImageCms.profileToProfile(img, src_prof, srgb_prof, outputMode="RGB")
+        if cs == "RGB" and img.mode == "RGBA":
+            rgb_part = ImageCms.profileToProfile(
+                img.convert("RGB"), src_prof, srgb_prof, outputMode="RGB"
+            )
+            rgb_part.putalpha(img.getchannel("A"))
+            return rgb_part
+    except Exception:
+        return img
+    return img
+
+
+def prepare_image_for_webp(
+    img: "Image.Image",
+    icc_profile: Optional[bytes] = None,
+) -> Tuple["Image.Image", bool]:
+    """Convert image to WebP-compatible sRGB (`RGB` or `RGBA`), stripping redundant opaque alpha.
 
     Returns `(converted_img, alpha_was_stripped)`.
     """
     mode = img.mode
     alpha_stripped = False
+
+    if mode == "CMYK" and icc_profile:
+        img = convert_to_srgb_pixels(img, icc_profile)
+        return img, False
 
     if mode.startswith("I;16"):
         # Properly scale 16-bit grayscale down to 8-bit instead of clamping
@@ -1369,6 +1475,10 @@ def prepare_image_for_webp(img: "Image.Image") -> Tuple["Image.Image", bool]:
         if extrema == (255, 255):
             img = img.convert("RGB")
             alpha_stripped = True
+
+    # Bake non-sRGB RGB profiles (e.g. Display P3 / Adobe RGB / Linear RGB) into sRGB pixels
+    if icc_profile and img.mode in ("RGB", "RGBA"):
+        img = convert_to_srgb_pixels(img, icc_profile)
 
     return img, alpha_stripped
 
@@ -1425,7 +1535,8 @@ def convert_single_image(asset: ImageAsset, cfg: RunConfig) -> ConversionOutcome
                 )
 
             raw_img.load()
-            icc_profile = raw_img.info.get("icc_profile")
+            raw_icc = raw_img.info.get("icc_profile")
+            icc_bytes = bytes(raw_icc) if isinstance(raw_icc, (bytes, bytearray)) and raw_icc else None
 
             # Choose lossless vs lossy encoding
             if is_jpg:
@@ -1438,14 +1549,18 @@ def convert_single_image(asset: ImageAsset, cfg: RunConfig) -> ConversionOutcome
                 # balanced mode
                 use_lossless = is_gui_or_flat_png(asset, raw_img, cfg.ui_max_dim)
 
-            img, alpha_stripped = prepare_image_for_webp(raw_img)
+            # In --keep-icc mode, keep raw pixels without baking ICC; otherwise normalize to sRGB and omit ICCP
+            img, alpha_stripped = prepare_image_for_webp(
+                raw_img,
+                icc_profile=None if cfg.keep_icc else icc_bytes,
+            )
 
         save_kwargs: Dict[str, object] = {
             "format": "WEBP",
             "method": cfg.method,
         }
-        if isinstance(icc_profile, (bytes, bytearray)) and icc_profile:
-            save_kwargs["icc_profile"] = bytes(icc_profile)
+        if cfg.keep_icc and icc_bytes is not None:
+            save_kwargs["icc_profile"] = icc_bytes
 
         if use_lossless:
             save_kwargs["lossless"] = True
@@ -2198,6 +2313,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
         action="store_true",
         help="Отключить визуальный прогрессбар.",
     )
+    parser.add_argument(
+        "--keep-icc",
+        action="store_true",
+        help=(
+            "Сохранять исходный ICC-профиль (чанк ICCP) внутри WebP. "
+            "По умолчанию цвета приводятся к sRGB и ICCP удаляется (экономит вес и предотвращает потемнение в ряде просмотрщиков Windows)."
+        ),
+    )
 
     ns = parser.parse_args(argv)
 
@@ -2235,6 +2358,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
         report_path=ns.report,
         verbose=ns.verbose,
         show_progress=not ns.no_progress,
+        keep_icc=ns.keep_icc,
     )
 
 
