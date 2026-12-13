@@ -200,28 +200,30 @@ class UnitTestsWithoutPillow(unittest.TestCase):
             root = Path(td)
             game = root / "game"
             (game / "images").mkdir(parents=True)
+            (game / "gui" / "custom").mkdir(parents=True)
             (game / "gui" / "button").mkdir(parents=True)
             (game / "saves").mkdir(parents=True)
 
             # Dummy files for fast dry run (no Pillow encoding)
             (game / "images" / "bg.jpg").write_bytes(b"x" * 2000)
             (game / "gui" / "window_icon.png").write_bytes(b"x" * 500)
+            (game / "gui" / "button" / "navigation_idle_background.png").write_bytes(b"x" * 500)
             (game / "saves" / "auto-1.png").write_bytes(b"x" * 500)
-            (game / "gui" / "button" / "choice_idle_background.png").write_bytes(b"x" * 800)
-            (game / "gui" / "button" / "choice_hover_background.png").write_bytes(b"x" * 800)
+            (game / "gui" / "custom" / "choice_idle_background.png").write_bytes(b"x" * 800)
+            (game / "gui" / "custom" / "choice_hover_background.png").write_bytes(b"x" * 800)
             (game / "script.rpy").write_text(
                 'image bg room = "images/bg.jpg"\n'
                 'define config.window_icon = "gui/window_icon.png"\n'
                 'style choice_button:\n'
-                '    background Frame("gui/button/choice_[prefix_]background.png", 4, 4)\n',
+                '    background Frame("gui/custom/choice_[prefix_]background.png", 4, 4)\n',
                 encoding="utf-8",
             )
 
             cfg = r2w.RunConfig(game_dir=root, dry_run=True, fast_dry_run=True)
             report = r2w.run_optimizer(cfg)
 
-            self.assertEqual(report["converted_count"], 3)  # bg.jpg + 2 choice buttons
-            self.assertEqual(report["skipped_count"], 1)    # window_icon.png (saves/ pruned before listing)
+            self.assertEqual(report["converted_count"], 3)  # bg.jpg + 2 custom choice buttons
+            self.assertEqual(report["skipped_count"], 2)    # window_icon.png + gui/button/navigation_idle_background.png
             self.assertEqual(report["references_updated"], 2)  # bg.jpg + choice_[prefix_]
             # Ensure nothing changed on disk
             self.assertTrue((game / "images" / "bg.jpg").exists())
@@ -235,6 +237,7 @@ class FullIntegrationTests(unittest.TestCase):
         game = root / "game"
         (game / "images" / "bg").mkdir(parents=True)
         (game / "images" / "sprites").mkdir(parents=True)
+        (game / "gui" / "custom").mkdir(parents=True)
         (game / "gui" / "button").mkdir(parents=True)
         (game / "tl" / "russian" / "images" / "bg").mkdir(parents=True)
         (game / "saves").mkdir(parents=True)
@@ -249,9 +252,12 @@ class FullIntegrationTests(unittest.TestCase):
         # 4) Opaque RGBA PNG (alpha should be stripped automatically!)
         opaque_rgba = make_noisy_rgb_image(320, 320, seed=4).convert("RGBA")
         opaque_rgba.save(game / "images" / "bg" / "opaque_rgba.png", "PNG")
-        # 5) GUI template pair (must use lossless WebP in balanced mode and update template atomically)
-        make_flat_ui_png(220, 60).save(game / "gui" / "button" / "choice_idle_background.png", "PNG", compress_level=1)
-        make_flat_ui_png(220, 60).save(game / "gui" / "button" / "choice_hover_background.png", "PNG", compress_level=1)
+        # 5) Custom GUI template pair (must use lossless WebP in balanced mode and update template atomically)
+        make_flat_ui_png(220, 60).save(game / "gui" / "custom" / "choice_idle_background.png", "PNG", compress_level=1)
+        make_flat_ui_png(220, 60).save(game / "gui" / "custom" / "choice_hover_background.png", "PNG", compress_level=1)
+        # 5b) Built-in Ren'Py engine GUI buttons (loaded via renpy/common/00gui.rpy -> MUST stay .png!)
+        make_flat_ui_png(220, 60).save(game / "gui" / "button" / "navigation_idle_background.png", "PNG", compress_level=1)
+        make_flat_ui_png(220, 60).save(game / "gui" / "button" / "slot_idle_background.png", "PNG", compress_level=1)
         # 6) Inline text-tag icon (small UI PNG -> lossless)
         make_flat_ui_png(64, 64).save(game / "gui" / "coin.png", "PNG", compress_level=1)
         # 7) Special Ren'Py files that must be skipped by default
@@ -292,7 +298,7 @@ class FullIntegrationTests(unittest.TestCase):
             'define config.window_icon = "gui/window_icon.png"\r\n'
             'define external_url = "https://example.com/images/bg/night.jpg"\r\n'
             'style choice_button:\r\n'
-            '    background Frame("gui/button/choice_[prefix_]background.png", 4, 4)\r\n'
+            '    background Frame("gui/custom/choice_[prefix_]background.png", 4, 4)\r\n'
             'label start:\r\n'
             '    e "Ты получил {image=gui/coin.png} монету! {b}Ура{/b}"\r\n'
             '    return\r\n'
@@ -340,8 +346,8 @@ class FullIntegrationTests(unittest.TestCase):
                 ("images/bg/night.webp", "images/bg/night.jpg"),
                 ("images/sprites/eileen_happy.webp", "images/sprites/eileen_happy.png"),
                 ("images/bg/opaque_rgba.webp", "images/bg/opaque_rgba.png"),
-                ("gui/button/choice_idle_background.webp", "gui/button/choice_idle_background.png"),
-                ("gui/button/choice_hover_background.webp", "gui/button/choice_hover_background.png"),
+                ("gui/custom/choice_idle_background.webp", "gui/custom/choice_idle_background.png"),
+                ("gui/custom/choice_hover_background.webp", "gui/custom/choice_hover_background.png"),
                 ("gui/coin.webp", "gui/coin.png"),
                 ("tl/russian/images/bg/school day.webp", "tl/russian/images/bg/school day.png"),
             ]:
@@ -352,7 +358,7 @@ class FullIntegrationTests(unittest.TestCase):
             # Verify modes in report: GUI files used lossless, large photos used lossy, opaque RGBA stripped alpha
             conv_map = {item["source"]: item for item in report["converted_files"]}
             self.assertEqual(conv_map["gui/coin.png"]["mode"], "lossless")
-            self.assertEqual(conv_map["gui/button/choice_idle_background.png"]["mode"], "lossless")
+            self.assertEqual(conv_map["gui/custom/choice_idle_background.png"]["mode"], "lossless")
             self.assertEqual(conv_map["images/bg/school day.png"]["mode"], "lossy")
             self.assertEqual(conv_map["images/bg/night.jpg"]["mode"], "lossy")
             self.assertTrue(conv_map["images/bg/opaque_rgba.png"]["alpha_stripped"])
@@ -374,6 +380,8 @@ class FullIntegrationTests(unittest.TestCase):
             # Verify skipped files remained untouched!
             for untouched in [
                 "gui/window_icon.png",
+                "gui/button/navigation_idle_background.png",
+                "gui/button/slot_idle_background.png",
                 "presplash.png",
                 "images/bg/dup.png",
                 "images/bg/dup.jpg",
@@ -397,7 +405,7 @@ class FullIntegrationTests(unittest.TestCase):
             self.assertIn('image bg night = "images/bg/night.webp"', script_text)
             self.assertIn('image eileen happy = "images/sprites/eileen_happy.webp"', script_text)
             self.assertIn('image bg opaque = "images/bg/opaque_rgba.webp"', script_text)
-            self.assertIn('Frame("gui/button/choice_[prefix_]background.webp", 4, 4)', script_text)
+            self.assertIn('Frame("gui/custom/choice_[prefix_]background.webp", 4, 4)', script_text)
             self.assertIn('{image=gui/coin.webp}', script_text)
             # Unconverted / special / URL references untouched!
             self.assertIn('image bg dup_png = "images/bg/dup.png"', script_text)
@@ -500,8 +508,15 @@ class FullIntegrationTests(unittest.TestCase):
             (game / "gui").mkdir(parents=True)
             # Full-screen noisy menu background inside gui/ -> should use fast lossy WebP
             make_noisy_rgb_image(800, 600, seed=31).save(game / "gui" / "main_menu.png", "PNG")
-            # Wide shallow textbox (1280x180, min dim <= 256) inside gui/ -> must stay lossless
+            # Wide shallow textbox (640x140, min dim <= 256) inside gui/ -> must stay lossless
             make_noisy_rgb_image(640, 140, seed=32).save(game / "gui" / "textbox.png", "PNG", compress_level=1)
+            # Explicitly referenced in gui.rpy / screens.rpy (as in real Ren'Py novels)
+            (game / "gui.rpy").write_text(
+                'define gui.main_menu_background = "gui/main_menu.png"\n'
+                'style window:\n'
+                '    background Image("gui/textbox.png")\n',
+                encoding="utf-8",
+            )
 
             cfg = r2w.RunConfig(game_dir=game, mode="balanced", method=4)
             report = r2w.run_optimizer(cfg)
@@ -509,6 +524,56 @@ class FullIntegrationTests(unittest.TestCase):
 
             self.assertEqual(conv_map["gui/main_menu.png"]["mode"], "lossy")
             self.assertEqual(conv_map["gui/textbox.png"]["mode"], "lossless")
+
+    def test_engine_gui_and_unreferenced_gui_protected_from_00gui_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            game = Path(td) / "game"
+            for sub in ("gui/button", "gui/phone/button", "gui/bar", "gui/scrollbar", "gui/slider", "images"):
+                (game / sub).mkdir(parents=True)
+
+            # Standard Ren'Py 00gui.rpy assets (loaded via gui.button_properties without .png in screens.rpy!)
+            make_flat_ui_png(200, 50).save(game / "gui" / "button" / "navigation_idle_background.png", "PNG", compress_level=1)
+            make_flat_ui_png(200, 50).save(game / "gui" / "button" / "choice_idle_background.png", "PNG", compress_level=1)
+            make_flat_ui_png(200, 50).save(game / "gui" / "button" / "slot_idle_background.png", "PNG", compress_level=1)
+            make_flat_ui_png(200, 50).save(game / "gui" / "phone" / "button" / "idle_background.png", "PNG", compress_level=1)
+            make_flat_ui_png(200, 20).save(game / "gui" / "bar" / "left.png", "PNG", compress_level=1)
+            make_flat_ui_png(20, 200).save(game / "gui" / "scrollbar" / "vertical_idle_bar.png", "PNG", compress_level=1)
+            make_flat_ui_png(20, 200).save(game / "gui" / "slider" / "vertical_idle_thumb.png", "PNG", compress_level=1)
+            # Unreferenced file directly in gui/ (e.g. nvl.png or frame.png not mentioned in game/*.rpy)
+            make_flat_ui_png(300, 200).save(game / "gui" / "nvl.png", "PNG", compress_level=1)
+            # Explicitly referenced file in gui/ -> SHOULD convert
+            make_noisy_rgb_image(512, 384, seed=61).save(game / "gui" / "main_menu.png", "PNG")
+            # Auto-loaded image in images/ with 0 .rpy refs -> SHOULD still convert!
+            make_noisy_rgb_image(512, 384, seed=62).save(game / "images" / "bg_auto.png", "PNG")
+
+            (game / "screens.rpy").write_text(
+                'define gui.main_menu_background = "gui/main_menu.png"\n'
+                'style navigation_button:\n'
+                '    properties gui.button_properties("navigation_button")\n'
+                'style choice_button:\n'
+                '    properties gui.button_properties("choice_button")\n',
+                encoding="utf-8",
+            )
+
+            cfg = r2w.RunConfig(game_dir=game, mode="balanced")
+            report = r2w.run_optimizer(cfg)
+
+            converted = {item["source"] for item in report["converted_files"]}
+            skipped = {item["source"]: item["reason"] for item in report["skipped_files"]}
+
+            self.assertEqual(converted, {"gui/main_menu.png", "images/bg_auto.png"})
+            self.assertEqual(skipped["gui/button/navigation_idle_background.png"], "engine_gui_asset")
+            self.assertEqual(skipped["gui/button/choice_idle_background.png"], "engine_gui_asset")
+            self.assertEqual(skipped["gui/button/slot_idle_background.png"], "engine_gui_asset")
+            self.assertEqual(skipped["gui/phone/button/idle_background.png"], "engine_gui_asset")
+            self.assertEqual(skipped["gui/bar/left.png"], "engine_gui_asset")
+            self.assertEqual(skipped["gui/scrollbar/vertical_idle_bar.png"], "engine_gui_asset")
+            self.assertEqual(skipped["gui/slider/vertical_idle_thumb.png"], "engine_gui_asset")
+            self.assertEqual(skipped["gui/nvl.png"], "unreferenced_gui_file")
+            # All protected PNGs still exist on disk
+            self.assertTrue((game / "gui" / "button" / "navigation_idle_background.png").exists())
+            self.assertTrue((game / "gui" / "nvl.png").exists())
+            self.assertIn('"gui/main_menu.webp"', (game / "screens.rpy").read_text(encoding="utf-8"))
 
     def test_implicit_images_dir_resolution_exact_template_and_inline(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -20,7 +20,7 @@
   - **Атомарные группы для шаблонов и переводов**: распознаёт Ren'Py-шаблоны вроде `gui/button/choice_[prefix_]background.png`, `imagebutton auto "gui/btn_%s.png"`, f-строки / `.format()`, а также зеркальные файлы переводов в `game/tl/<lang>/...`. Группа конвертируется целиком или не конвертируется вовсе, чтобы не сломать интерфейс и переводы.
   - Сохраняет исходную кодировку (UTF-8 / UTF-8 BOM) и переводы строк (`CRLF` / `LF`).
 - **Защита от типичных ошибок Ren'Py:**
-  - По умолчанию пропускает служебные папки (`saves/`, `cache/`, `python-packages/`) и спецфайлы сборки (`presplash.*`, `window_icon.png`, `android-*`, `ios-*`, `web-*`).
+  - По умолчанию пропускает служебные папки (`saves/`, `cache/`, `python-packages/`), стандартный GUI движка Ren'Py (`gui/button/`, `gui/phone/`, `gui/bar/`, `gui/scrollbar/`, `gui/slider/` и файлы в `gui/`, не упомянутые явно в `.rpy`, т.к. `renpy/common/00gui.rpy` зашивает их `.png`-пути) и спецфайлы сборки (`presplash*`, `window_icon.png`, `android-*`, `ios-*`, `web-*`).
   - Пропускает анимированные PNG (APNG), файлы больше лимита WebP (`16383x16383`) и коллизии имён (если `.webp` уже существует или рядом лежат `foo.png` и `foo.jpg`).
   - Проверяет каждый записанный `.webp` на корректность декодирования перед заменой.
   - Предупреждает о `.rpa`-архивах, `.rpyc` без `.rpy`, динамической сборке расширений (`+ ".png"`) и `build.classify`.
@@ -88,7 +88,7 @@ pip install -r requirements.txt
 - `--keep-originals` — оставить старые `.png`/`.jpg` рядом с `.webp`.
 - `--backup-dir PATH` — сохранить бэкап оригиналов и изменённых `.rpy`.
 - `--exclude GLOB` — исключить файлы по маске (можно передавать несколько раз).
-- `--include-special` — также конвертировать `presplash.*`, `window_icon.png`, `android-*`, `ios-*`, `web-*`.
+- `--include-special` — также конвертировать стандартный GUI (`gui/button`, `gui/phone`, `gui/bar`, `gui/scrollbar`, `gui/slider`, неупомянутые файлы в `gui/`) и служебные файлы (`presplash*`, `window_icon.png`, `android-*`, `ios-*`, `web-*`). Осторожно: `renpy/common/00gui.rpy` ожидает `.png` в `gui/button/`.
 - `--clean-rpyc` — удалить парные `.rpyc` для изменённых `.rpy` (Ren'Py пересоберёт их при запуске).
 - `--clean-cache` — удалить `game/cache/bytecode*.rpyb`.
 - `--workers N` — число параллельных потоков кодирования.

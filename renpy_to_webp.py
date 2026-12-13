@@ -61,17 +61,23 @@ DEFAULT_SPECIAL_FILENAMES = {
     "window_icon.png",
 }
 
-DEFAULT_ROOT_SPECIAL_NAMES = {
-    "presplash.png",
-    "presplash.jpg",
-    "presplash.jpeg",
-}
-
 DEFAULT_ROOT_SPECIAL_PREFIXES = (
+    "presplash",
     "android-",
     "ios-",
     "web-",
 )
+
+# Subfolders under `game/gui/` (and `game/tl/<lang>/gui/`) whose `.png` filenames are
+# hardcoded inside Ren'Py's built-in engine code (`renpy/common/00gui.rpy`), e.g.
+# `gui.button_properties()` -> `gui/button/<kind>_[prefix_]background.png`.
+DEFAULT_ENGINE_GUI_SUBDIRS = {
+    "button",
+    "phone",
+    "bar",
+    "scrollbar",
+    "slider",
+}
 
 GUI_DIR_NAMES = {"gui", "ui", "interface", "icons", "icon", "cursors", "cursor"}
 
@@ -709,6 +715,18 @@ def is_in_excluded_dir(rel_parts_lower: Tuple[str, ...]) -> bool:
     return any(part in ALWAYS_EXCLUDED_DIRS for part in rel_parts_lower[:-1])
 
 
+def is_engine_managed_gui_path(rel_parts_lower: Tuple[str, ...]) -> bool:
+    """Return True for `gui/{button,phone,bar,scrollbar,slider}/...` (and `tl/<lang>/gui/...`)."""
+    sub = rel_parts_lower[2:] if (len(rel_parts_lower) >= 3 and rel_parts_lower[0] == "tl") else rel_parts_lower
+    return len(sub) >= 3 and sub[0] == "gui" and sub[1] in DEFAULT_ENGINE_GUI_SUBDIRS
+
+
+def is_inside_gui_root(rel_key: str) -> bool:
+    parts = rel_key.split("/")
+    sub = parts[2:] if (len(parts) >= 3 and parts[0] == "tl") else parts
+    return len(sub) >= 2 and sub[0] == "gui"
+
+
 def get_exclusion_reason(rel_posix: str, cfg: RunConfig) -> Optional[str]:
     parts_lower = tuple(rel_posix.lower().split("/"))
     filename_lower = parts_lower[-1]
@@ -719,9 +737,9 @@ def get_exclusion_reason(rel_posix: str, cfg: RunConfig) -> Optional[str]:
     if not cfg.include_special:
         if filename_lower in DEFAULT_SPECIAL_FILENAMES:
             return "special_renpy_file"
+        if is_engine_managed_gui_path(parts_lower):
+            return "engine_gui_asset"
         if len(parts_lower) == 1:
-            if filename_lower in DEFAULT_ROOT_SPECIAL_NAMES:
-                return "special_renpy_file"
             if any(filename_lower.startswith(pref) for pref in DEFAULT_ROOT_SPECIAL_PREFIXES):
                 return "special_renpy_file"
 
@@ -1826,6 +1844,22 @@ def run_optimizer(cfg: RunConfig) -> Dict[str, object]:
         f"(атомарных групп шаблонов/переводов: {len(multi_groups)})"
     )
 
+    # Protect unreferenced images under `game/gui/` (not auto-loaded by Ren'Py's `images/` scanner;
+    # if unreferenced in `game/*.rpy`, they are likely loaded by `renpy/common/00gui.rpy` or dynamic code).
+    if not cfg.include_special:
+        referenced_roots = {
+            uf.find(e.group_key)
+            for edits in edits_by_file.values()
+            for e in edits
+        }
+        for asset in assets.values():
+            if (
+                asset.excluded_reason is None
+                and is_inside_gui_root(asset.rel_key)
+                and uf.find(asset.rel_key) not in referenced_roots
+            ):
+                asset.excluded_reason = "unreferenced_gui_file"
+
     # 3. Convert images (or fast-dry-run simulate)
     outcomes: Dict[str, ConversionOutcome] = {}
     work_assets: List[ImageAsset] = []
@@ -2278,7 +2312,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunConfig:
     parser.add_argument(
         "--include-special",
         action="store_true",
-        help="Также конвертировать служебные файлы Ren'Py (presplash.*, window_icon.png, android-*, ios-*, web-*).",
+        help=(
+            "Также конвертировать служебные файлы и стандартный GUI Ren'Py "
+            "(gui/button, gui/phone, gui/bar, gui/scrollbar, gui/slider, неупомянутые файлы в gui/, "
+            "presplash*, window_icon.png, android-*, ios-*, web-*). "
+            "Осторожно: стандартный движок Ren'Py (00gui.rpy) ожидает .png в gui/button/!"
+        ),
     )
     parser.add_argument(
         "--clean-rpyc",
